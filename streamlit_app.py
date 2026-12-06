@@ -10,9 +10,13 @@
   자주 쓰는 조작(생략률 · 승인)은 화면 아래 고정 바.
 - v2.1: 관제 화면 참고 — 헤더 바, 제목줄 카드, 반원 게이지, 상태 타일, 공정 흐름 줄, 패널 구획.
   이전 화면은 backup/app_v2_minimal_20261201.py.
+- v2.2(최종 피드백 3번): 기준 설정 패널을 위로 꺼냄(불량 기준 Ra · 허용 누락률 · 확인검사 비율).
+  기준을 바꾸면 검사 대상 목록 · 검사 비율 · 불량 포착률이 함께 바뀐다. 포착률은 같은 기준을 학습 122건
+  내부 교차검증 예측값(OOF)에 적용한 값(cv_policy.py). 불량 기준 0.8 µm가 팀 기준이고 다른 값은 참고용.
 - private/test_31.csv는 읽지 않는다.
 """
 
+import sys
 from pathlib import Path
 
 import altair as alt
@@ -23,15 +27,17 @@ from sklearn.ensemble import RandomForestRegressor
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(HERE))   # 옆의 cv_policy.py
+from cv_policy import evaluate, prepare
+
 # 배포본(Streamlit Cloud)은 앱 옆 data/ 에 필요한 CSV 2개만 둔다. 없으면 프로젝트 폴더 구조에서 읽는다.
 if (HERE / "data").is_dir():
-    TRAIN_CSV, CURVE_CSV = HERE / "data" / "train_122.csv", HERE / "data" / "contest_skip_curve_fine.csv"
+    TRAIN_CSV, OOF_CSV = HERE / "data" / "train_122.csv", HERE / "data" / "oof_rf5.csv"
 else:
-    TRAIN_CSV, CURVE_CSV = ROOT / "share" / "train_122.csv", ROOT / "results" / "contest_skip_curve_fine.csv"
+    TRAIN_CSV, OOF_CSV = ROOT / "share" / "train_122.csv", ROOT / "results" / "team_oof_predictions_reproduced.csv"
 F5 = ["RPM", "Feedrate", "Feed_per_tooth", "Cutting_depth", "Clamping_torque"]
 LABEL = {"RPM": "회전수", "Feedrate": "이송", "Feed_per_tooth": "날당이송", "Cutting_depth": "절입", "Clamping_torque": "토크"}
-THRESHOLD = 0.8
-SAFE, LIMIT = 12, 33      # 내부 CV: 4반복 모두 누락 0건 한계 · 허용 누락률 3% 한계 (results/feedback_1125.md B)
+TEAM_TH = 0.8             # 팀 실험 기준. 다른 값은 참고용(팀 미확정)
 LOG = Path(__file__).resolve().parent / "inspection_log.csv"
 
 # 색: 회색 바탕 + 포인트 초록(발표자료와 같은 색) = 정상 · 진행 · 승인, 빨강 = 필수검사 · 불합격 · 경고
@@ -53,7 +59,7 @@ header[data-testid="stHeader"], [data-testid="stSidebarCollapsedControl"] {displ
   display:flex; align-items:center; justify-content:center; font-size:16px;}
 .hdr .t {font-size:22px; font-weight:800; color:#1F2933;} .hdr .s {color:#6B7482; font-size:14px;}
 /* 제목줄 있는 카드 */
-.card {background:#FFFFFF; border:1px solid #E4E7EB; border-radius:12px; height:148px; overflow:hidden;}
+.card {background:#FFFFFF; border:1px solid #E4E7EB; border-radius:12px; height:162px; overflow:hidden;}
 .card .h {padding:8px 14px; border-bottom:1px solid #EEF0F2; font-size:13px; font-weight:700; color:#6B7482;
   display:flex; justify-content:space-between;}
 .card .b {padding:10px 14px; display:flex; align-items:center; gap:12px;}
@@ -61,7 +67,7 @@ header[data-testid="stHeader"], [data-testid="stSidebarCollapsedControl"] {displ
 .card small {color:#6B7482; font-size:12.5px; line-height:1.5;}
 .bar {height:8px; background:#E4E7EB; border-radius:4px; margin-top:6px; overflow:hidden;} .bar i {display:block; height:100%;}
 /* 상태 타일: 색을 칠한 큰 칸 */
-.tile {border-radius:12px; height:148px; color:#FFFFFF; padding:16px 18px; display:flex; flex-direction:column;
+.tile {border-radius:12px; height:162px; color:#FFFFFF; padding:16px 18px; display:flex; flex-direction:column;
   justify-content:center;}
 .tile b {font-size:24px; line-height:1.3;} .tile span {font-size:13.5px; opacity:.9;}
 .tile.wait {background:#3E4652;} .tile.done {background:#00A765;} .tile.warn {background:#C0392B;}
@@ -72,7 +78,7 @@ header[data-testid="stHeader"], [data-testid="stSidebarCollapsedControl"] {displ
 .step:first-child {padding-left:14px; clip-path:polygon(0 0, calc(100% - 14px) 0, 100% 50%, calc(100% - 14px) 100%, 0 100%);}
 .step b {display:block; font-size:19px; color:#1F2933;}
 /* 패널: 제목줄 + 흰 바탕 */
-.st-key-p_list, .st-key-p_input {background:#FFFFFF; border:1px solid #E4E7EB; border-radius:12px; padding:0 14px 14px;}
+.st-key-p_list, .st-key-p_input, .st-key-p_set {background:#FFFFFF; border:1px solid #E4E7EB; border-radius:12px; padding:0 14px 14px;}
 .ph {margin:0 -14px 4px; padding:10px 14px; border-bottom:1px solid #EEF0F2; display:flex;
   justify-content:space-between; align-items:center; font-weight:800; color:#1F2933;}
 .ph span {font-weight:400; font-size:13px; color:#6B7482;}
@@ -107,9 +113,14 @@ def load_model():
     train = pd.read_csv(TRAIN_CSV)
     model = RandomForestRegressor(n_estimators=100, random_state=42).fit(train[F5], train["Avg_Ra"])
     known = set(map(tuple, train[F5].to_numpy()))
-    curve = pd.read_csv(CURVE_CSV)
-    curve = curve[curve["ranking"] == "RF 회귀(5var)"][["skip_rate", "miss_mean"]]
-    return train, model, known, curve
+    oof = prepare(pd.read_csv(OOF_CSV), train)   # 내부 CV 예측값(RF 회귀 5var) + 학습 fold에 없던 조건 표시
+    return train, model, known, oof
+
+
+@st.cache_data
+def cv_eval(th, skip, check):
+    """같은 기준을 학습 122건 내부 CV 예측값에 적용한 결과(모델 재학습 없음)."""
+    return evaluate(load_model()[3], th, skip, check)
 
 
 @st.cache_data
@@ -128,11 +139,11 @@ def today_batch(n=40, seed=7):
     return df
 
 
-def classify(batch, skip, check_ratio):
-    """제안 운영 정책(v1 · 발표 13장과 같은 규칙)으로 검사 구분을 정한다. batch는 예측 Ra 낮은 순."""
+def classify(batch, skip, check_ratio, th):
+    """제안 운영 정책(v1 · 발표 13장과 같은 규칙, 기준 th)으로 검사 구분을 정한다. batch는 예측 Ra 낮은 순."""
     n = len(batch)
-    must = (batch["예측 Ra"] > THRESHOLD) | batch["고객 필수검사"]
-    prio = ~must & (batch["신규 조건"] | (batch["예측 Ra"] > THRESHOLD - 0.1))
+    must = (batch["예측 Ra"] > th) | batch["고객 필수검사"]
+    prio = ~must & (batch["신규 조건"] | (batch["예측 Ra"] > th - 0.1))
     eligible = batch.index[~must & ~prio]
     k = min(int(np.floor(skip / 100 * n)), len(eligible))
     skip_idx = list(eligible[:k])
@@ -143,12 +154,12 @@ def classify(batch, skip, check_ratio):
     for i in skip_idx:
         kind[i] = "확인검사" if i in check_idx else "생략"
     reason = np.select(
-        [batch["고객 필수검사"], batch["예측 Ra"] > THRESHOLD, batch["신규 조건"], prio, kind == "확인검사"],
-        ["고객 필수 품목", "예측 Ra 0.8 초과", "처음 보는 조건", "기준 근처(0.7~0.8)", "무작위 확인"], "")
+        [batch["고객 필수검사"], batch["예측 Ra"] > th, batch["신규 조건"], prio, kind == "확인검사"],
+        ["고객 필수 품목", f"예측 Ra {th:g} 초과", "처음 보는 조건", f"기준 근처({th - 0.1:g}~{th:g})", "무작위 확인"], "")
     return kind, reason
 
 
-train, model, known, curve = load_model()
+train, model, known, oof = load_model()
 batch = today_batch().copy()
 batch["예측 Ra"] = model.predict(batch[F5]).round(3)
 batch["신규 조건"] = [tuple(r) not in known for r in batch[F5].to_numpy()]
@@ -157,6 +168,7 @@ n = len(batch)
 
 ss = st.session_state
 ss.setdefault("skip", 30)
+ss.setdefault("th", TEAM_TH)
 ss.setdefault("allowed", 3.0)
 ss.setdefault("check_ratio", 10)
 ss.setdefault("approved", False)
@@ -168,23 +180,24 @@ def reset_approval():
     ss.approved = False
 
 
-batch["구분"], batch["근거"] = classify(batch, ss.skip, ss.check_ratio)
+TH = round(float(ss.th), 2)   # 슬라이더 소수 오차 제거 (0.8 == 팀 기준 비교용)
+batch["구분"], batch["근거"] = classify(batch, ss.skip, ss.check_ratio, TH)
 skipped = batch["구분"] == "생략"
 n_skip = int(skipped.sum())
-# 내부 CV 곡선은 생략률 50%까지만 쓴다(그 위는 참고값도 없음)
-exp_miss = (float(curve.loc[(curve["skip_rate"] - ss.skip / 100).abs().idxmin(), "miss_mean"]) * 100
-            if ss.skip <= 50 else np.nan)
-mode = "안전" if ss.skip <= SAFE else ("효율" if ss.skip <= LIMIT else "비권장")
-warn = mode == "비권장" or exp_miss > ss.allowed
+# 검증 결과 기준: 같은 기준(불량 기준 · 생략률 · 확인검사 비율 · 규칙)을 내부 CV 예측값에 적용
+cv = cv_eval(TH, ss.skip, ss.check_ratio)
+exp_miss = (1 - cv["hit"]) * 100
+mode = "안전" if cv["miss_worst"] < 1e-9 else ("효율" if exp_miss <= ss.allowed else "비권장")
+warn = mode == "비권장"
 
 todo = batch[~skipped].sort_values("예측 Ra", ascending=False).reset_index(drop=True)
 todo.insert(0, "순번", range(1, len(todo) + 1))
 todo["구분 "] = [f"{KIND[k][0]} {k}".strip() for k in todo["구분"]]
 measured = todo["제품ID"].map(ss.results)
 todo["측정 Ra"] = measured.map(lambda r: "" if pd.isna(r) else f"{r:.2f}")   # 빈 칸은 글자 없이
-todo["판정"] = measured.map(lambda r: "" if pd.isna(r) else ("불합격" if r > THRESHOLD else "합격"))
+todo["판정"] = measured.map(lambda r: "" if pd.isna(r) else ("불합격" if r > TH else "합격"))
 n_done = int(measured.notna().sum())
-n_fail = int((measured > THRESHOLD).sum())
+n_fail = int((measured > TH).sum())
 cnt = batch["구분"].value_counts()
 
 # ---------------------------------------------------------------- 상단: 헤더 바 · 카드 4개 · 상태 타일
@@ -192,34 +205,50 @@ cnt = batch["구분"].value_counts()
 st.markdown(f"<div class='hdr'><div style='display:flex;gap:12px;align-items:center'><div class='logo'>Ra</div>"
             f"<div><div class='t'>오늘 검사 · 선택적 검사 대시보드</div>"
             f"<div class='s'>품생품사 · 가공품 {n}개 · 가상 데이터(MVP) · 예측 = RF 회귀(학습 122건)</div></div></div>"
-            f"<div class='s'>판정 기준 Ra ≤ {THRESHOLD} µm</div></div>", unsafe_allow_html=True)
+            f"<div class='s'>판정 기준 Ra ≤ {TH:g} µm{'' if TH == TEAM_TH else ' (참고용)'}</div></div>",
+            unsafe_allow_html=True)
 st.write("")
 
-top = st.columns([1, 1, 1, 1, 1.15], gap="small")
-top[0].markdown(f"<div class='card'><div class='h'>검사 대상</div><div class='b'><div>"
-                f"<div class='big'>{n - n_skip}<span style='font-size:18px'>개</span></div>"
+# 기준 설정 패널: 여기 값이 바뀌면 아래 목록 · 검사 비율 · 포착률이 함께 바뀐다 (생략률은 화면 아래 바)
+with st.container(key="p_set"):
+    st.markdown("<div class='ph'>⚙ 검사 기준 설정<span>바꾸면 검사 목록 · 검사 비율 · 불량 포착률이 함께 바뀜 · "
+                "생략 범위는 화면 아래 바</span></div>", unsafe_allow_html=True)
+    s1, s2, s3 = st.columns(3, gap="large")
+    s1.slider("불량 기준 Ra (µm) — 이 값 초과면 불량", 0.6, 1.2, step=0.05, key="th", format="%.2f",
+              on_change=reset_approval)
+    s2.slider("허용 불량 누락률 (%)", 1.0, 10.0, step=0.5, key="allowed", format="%.1f", on_change=reset_approval)
+    s3.slider("생략 후보 중 확인검사 비율 (%)", 0, 30, step=5, key="check_ratio", on_change=reset_approval)
+    note = ("0.8 µm = 팀 실험 기준" if TH == TEAM_TH else
+            f"<b style='color:{RED}'>{TH:g} µm는 참고용</b>(팀 기준 0.8) — 모델은 다시 학습하지 않고 판정선만 옮김")
+    st.markdown(f"<div style='color:{MUTED};font-size:13px'>{note} · 학습 122건 중 불량 "
+                f"{int((train['Avg_Ra'] > TH).sum())}건 · 실제 적용 시 도면 · 고객 공차 기준을 쓴다</div>",
+                unsafe_allow_html=True)
+st.write("")
+
+top = st.columns([1, 1, 1.1, 1, 1.15], gap="small")
+top[0].markdown(f"<div class='card'><div class='h'>검사 대상<span>검사 비율 {(n - n_skip) / n:.0%}</span></div>"
+                f"<div class='b'><div><div class='big'>{n - n_skip}<span style='font-size:18px'>개</span></div>"
                 f"<small><b style='color:{RED}'>▲ 필수 {cnt.get('필수검사', 0)}</b> · ◆ 우선 {cnt.get('우선검사', 0)} · "
                 f"일반·확인 {cnt.get('일반검사', 0) + cnt.get('확인검사', 0)}</small></div></div></div>",
                 unsafe_allow_html=True)
 top[1].markdown(f"<div class='card'><div class='h'>생략<span>설정 {ss.skip}%</span></div><div class='b'>"
                 f"{gauge(n_skip / n, MUTED, f'{n_skip / n:.0%}')}<div><div class='big' style='font-size:28px'>"
                 f"{n_skip}개</div><small>실제 생략<br>(필수·우선 제외)</small></div></div></div>", unsafe_allow_html=True)
-miss_txt = "—" if np.isnan(exp_miss) else f"{exp_miss:.1f}%"
-miss_ok = not np.isnan(exp_miss) and exp_miss <= ss.allowed
-fill = 100 if np.isnan(exp_miss) else min(exp_miss / ss.allowed, 1) * 100
-top[2].markdown(f"<div class='card'><div class='h'>예상 누락률<span>내부 CV 참고값</span></div><div class='b'>"
-                f"<div style='width:100%'><div class='big' style='color:{GREEN if miss_ok else RED}'>{miss_txt}</div>"
-                f"<div class='bar'><i style='width:{fill:.0f}%;background:{GREEN if miss_ok else RED}'></i></div>"
-                f"<small>허용 {ss.allowed:.1f}% {'이내' if miss_ok else '초과'}</small></div></div></div>",
-                unsafe_allow_html=True)
+miss_ok = exp_miss <= ss.allowed
+hit_col = GREEN if miss_ok else RED
+top[2].markdown(f"<div class='card'><div class='h'>불량 포착률<span>같은 기준 · 내부 CV 검증</span></div><div class='b'>"
+                f"<div style='width:100%'><div class='big' style='color:{hit_col}'>{cv['hit'] * 100:.1f}%</div>"
+                f"<div class='bar'><i style='width:{cv['hit'] * 100:.0f}%;background:{hit_col}'></i></div>"
+                f"<small>누락률 {exp_miss:.1f}% · 허용 {ss.allowed:.1f}% {'이내' if miss_ok else '초과'}<br>"
+                f"놓친 불량 {cv['miss_mean']:.1f}건(최악 {cv['miss_worst']:.0f}) / 불량 {cv['n_bad']:.0f}건 · "
+                f"CV 생략 {cv['skip_rate']:.0%}</small></div></div></div>", unsafe_allow_html=True)
 top[3].markdown(f"<div class='card'><div class='h'>검사 진행<span>기록 {n_done}/{len(todo)}</span></div><div class='b'>"
                 f"{gauge(n_done / len(todo), GREEN, f'{n_done / len(todo):.0%}')}<div>"
                 f"<small>합격 <b style='color:{GREEN}'>{n_done - n_fail}</b><br>불합격 "
                 f"<b style='color:{RED if n_fail else INK}'>{n_fail}</b></small></div></div></div>",
                 unsafe_allow_html=True)
 if warn:
-    status = ("warn", "⚠ 승인 불가", f"허용 누락률 {ss.allowed:.1f}% 초과 — 생략률을 낮추세요" if exp_miss > ss.allowed
-              else f"생략률 {LIMIT}% 초과 — 권장 범위 밖")
+    status = ("warn", "⚠ 승인 불가", f"내부 CV 누락률이 허용 {ss.allowed:.1f}% 초과 — 생략률을 낮추세요")
 elif ss.approved:
     status = ("done", "✔ 승인됨", "아래 목록대로 검사")
 else:
@@ -263,14 +292,14 @@ with right, st.container(key="p_input"):
         ra = st.number_input("측정 Ra (µm)", 0.0, 3.0, value=None, step=0.01, format="%.2f",
                              placeholder="측정값 입력", key=f"ra_{item['제품ID']}")
         if ra is not None:
-            ok = ra <= THRESHOLD
+            ok = ra <= TH
             st.markdown(f"<div class='rt {'pass' if ok else 'fail'}'>{'✔ 합격' if ok else '▲ 불합격'}</div>",
                         unsafe_allow_html=True)
         if st.button("저장", type="primary", width="stretch", disabled=ra is None):
             ss.results[item["제품ID"]] = ra
             pd.DataFrame([{"제품ID": item["제품ID"], "예측Ra": item["예측 Ra"], "검사구분": item["구분"],
-                           "측정Ra": ra, "판정": "불합격" if ra > THRESHOLD else "합격", "승인": ss.approved,
-                           "생략률설정": ss.skip}]).to_csv(LOG, mode="a", header=not LOG.exists(), index=False,
+                           "측정Ra": ra, "판정": "불합격" if ra > TH else "합격", "승인": ss.approved,
+                           "생략률설정": ss.skip, "불량기준": TH}]).to_csv(LOG, mode="a", header=not LOG.exists(), index=False,
                                                          encoding="utf-8-sig")
             st.rerun()
     else:
@@ -282,16 +311,24 @@ with right, st.container(key="p_input"):
 
 # ---------------------------------------------------------------- 자세히 (설정 · 근거 · 가공조건)
 
-with st.expander("자세히 — 기준 설정 · 누락률 곡선 · 가공조건"):
-    c1, c2 = st.columns(2)
-    c1.slider("허용 불량 누락률 (%)", 1.0, 10.0, step=0.5, key="allowed", on_change=reset_approval)
-    c2.slider("생략 후보 중 확인검사 비율 (%)", 0, 30, step=5, key="check_ratio", on_change=reset_approval)
-    cv = curve[curve["skip_rate"] <= 0.5].assign(**{"생략률(%)": lambda d: d["skip_rate"] * 100,
-                                                     "누락률(%)": lambda d: d["miss_mean"] * 100,
-                                                     "무작위(%)": lambda d: d["skip_rate"] * 100})
-    st.line_chart(cv.set_index("생략률(%)")[["누락률(%)", "무작위(%)"]], height=220, color=["#1F2933", "#BFC5CD"])
-    st.caption("검사 생략률별 불량 누락률 — RF 회귀, 학습 122건 내부 교차검증(5-Fold × 4반복). 실제 운영 성능은 낮을 수 있음. "
-               "판정 기준 Ra > 0.8 µm는 팀 실험 기준이며 실제 적용 시 도면 기준을 쓴다.")
+with st.expander("자세히 — 포착률 곡선 · 가공조건"):
+    # 지금 기준(불량 기준 · 확인검사 비율 · 규칙)에서 생략률 설정만 바꿔 가며 내부 CV 결과를 본다
+    pts = pd.DataFrame([{"설정": s, **cv_eval(TH, s, ss.check_ratio)} for s in range(0, 62, 2)])
+    pts = pts.assign(**{"실제 생략률(%)": (pts["skip_rate"] * 100).round(1), "불량 포착률(%)": pts["hit"] * 100})
+    pts = pts.drop_duplicates("실제 생략률(%)")
+    pts["무작위 생략(%)"] = 100 - pts["실제 생략률(%)"]
+    long = pts.melt("실제 생략률(%)", ["불량 포착률(%)", "무작위 생략(%)"], "선", "값")
+    ymin = float(np.floor(min(pts["불량 포착률(%)"].min(), 100 - ss.allowed) / 5) * 5 - 5)
+    st.altair_chart(alt.Chart(long).mark_line(point=True).encode(
+        x=alt.X("실제 생략률(%):Q"), y=alt.Y("값:Q", title="불량 포착률(%)", scale=alt.Scale(domain=[max(ymin, 0), 100])),
+        color=alt.Color("선:N", scale=alt.Scale(domain=["불량 포착률(%)", "무작위 생략(%)"], range=["#1F2933", "#BFC5CD"]), legend=alt.Legend(orient="bottom", title=None)),
+        tooltip=["실제 생략률(%)", "선", alt.Tooltip("값:Q", format=".1f")]).properties(height=240)
+        + alt.Chart(pd.DataFrame({"y": [100 - ss.allowed]})).mark_rule(color=RED, strokeDash=[4, 3]).encode(y="y:Q"),
+        width="stretch")
+    st.caption(f"불량 기준 Ra > {TH:g} µm · 확인검사 {ss.check_ratio}% · 규칙(필수 · 우선 제외) 적용 후 실제 생략률별 불량 포착률"
+               f"(빨간 점선 = 허용 누락률 {ss.allowed:g}%) — "
+               "RF 회귀, 학습 122건 내부 교차검증(5-Fold × 4반복) 예측값. 실제 운영 성능은 낮을 수 있음. "
+               "고객 필수검사 품목은 검증 데이터에 없어 반영하지 않음.")
     st.dataframe(batch[["제품ID", "예측 Ra", "구분", "근거"] + F5].rename(columns=LABEL), hide_index=True,
                  width="stretch", height=260)
 
@@ -329,7 +366,7 @@ with st.container(key="bottombar"):
         st.markdown(f"<div style='display:flex;justify-content:space-between;gap:12px;color:#6B7482;font-size:13px'>"
                     f"<span>← 예측 Ra 낮음 · <b style='color:#1F2933'>생략 {n_skip}</b></span>"
                     f"<span>▲ 필수 · ◆ 우선 · ● 확인검사 · ┆ 설정 · ┃ 실제 생략 경계</span>"
-                    f"<span><b style='color:{tone}'>설정 {ss.skip}% · {mode}</b> (안전 ≤{SAFE} · 효율 ≤{LIMIT})</span>"
+                    f"<span><b style='color:{tone}'>설정 {ss.skip}% · {mode}</b> (안전 = CV 누락 0건 · 효율 = 허용 이내)</span>"
                     f"<span><b style='color:#1F2933'>검사 {n - n_skip}</b> · 높음 →</span></div>",
                     unsafe_allow_html=True)
     with b2:
